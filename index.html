@@ -426,7 +426,7 @@ function topoSort(tasks){
   const indeg = new Map(), succ = new Map();
   tasks.forEach(t => { indeg.set(t.id, 0); succ.set(t.id, []); });
   for(const t of tasks) for(const d of (t.deps||[])){
-    if(ids.has(d) && d !== t.id){ succ.get(d).push(t.id); indeg.set(t.id, indeg.get(t.id)+1); }
+    if(ids.has(d)){ succ.get(d).push(t.id); indeg.set(t.id, indeg.get(t.id)+1); }
   }
   const q = tasks.filter(t => indeg.get(t.id)===0).map(t => t.id);
   const order = [];
@@ -475,7 +475,7 @@ function triangular(a, m, b, r){
 function runMonteCarlo(p, n){
   n = n || 2000;
   const cpm = computeCPM(p);
-  if(!cpm) return null;
+  if(!cpm || cpm.cyclicIds.length) return null;
   const map = new Map(p.tasks.map(t => [t.id, t]));
   const dist = cpm.order.map(id => {
     const t = map.get(id), e = t.est || {};
@@ -503,7 +503,7 @@ function runMonteCarlo(p, n){
     samples.push(T);
   }
   samples.sort((x,y) => x - y);
-  const pct = q => samples[Math.min(samples.length-1, Math.floor(q * (samples.length-1)))];
+  const pct = q => samples[Math.min(samples.length-1, Math.ceil(q * samples.length)-1)];
   return { n, min:samples[0], max:samples[samples.length-1], p50:pct(.5), p80:pct(.8), p95:pct(.95), samples };
 }
 
@@ -621,7 +621,28 @@ function crashingAnalysis(p){
 /* ================= 状态 ================= */
 let storageOk = true;
 let state = null;
-let monteResult = null;   // 蒙特卡洛缓存 {pid, data}
+let monteResult = null;
+function scheduleKey(p){
+  return JSON.stringify([p.id,p.start,p.tasks.map(t=>[t.id,t.est,t.deps])]);
+}
+// 开工日为第 0 天，按自然日比较，避免夏令时造成 23/25 小时的偏差。
+function deadlineSummary(start, target, data){
+  if(!target) return '请选择目标日期';
+  const days = (Date.parse(target)-Date.parse(start))/86400000;
+  if(!Number.isFinite(days)) return '请检查开工日期和目标日期';
+  if(days<0) return '目标日期早于开工日期';
+  const count = data.samples.filter(x=>x<=days).length;
+  const delta = days-Math.ceil(data.p80);
+  const margin = delta===0 ? '与 P80 同日' : delta>0 ? '比 P80 多 '+delta+' 天缓冲' : '距 P80 还差 '+(-delta)+' 天';
+  return '按期完成 '+(count/data.n*100).toFixed(1)+'%（'+count+' / '+data.n+'） · '+margin;
+}
+document.addEventListener('input', event=>{
+  if(event.target.id!=='monte-deadline' || !monteResult) return;
+  const p = activeProject();
+  if(!p || scheduleKey(p)!==monteResult.key) return;
+  monteResult.deadline = event.target.value;
+  $('#monte-summary').textContent = deadlineSummary(p.start,monteResult.deadline,monteResult.data);
+});
 const ui = {
   view:'dashboard',
   projectId:null,
@@ -1308,7 +1329,8 @@ function ccpmAnalysis(p){
 /* —— PERT / 蒙特卡洛 —— */
 function pertTabHTML(p){
   const withEst = p.tasks.filter(hasEst);
-  const cache = (monteResult && monteResult.pid === p.id) ? monteResult.data : null;
+  const cache = monteResult?.key===scheduleKey(p) ? monteResult.data : null;
+  const blocked = topoSort(p.tasks).cyclicIds.length>0;
   return `<div class="dash-grid" style="grid-template-columns:1fr 1.4fr">
     <div class="panel">
       <div class="panel-title">🎯 三点估算（PERT β 分布）</div>
@@ -1322,16 +1344,20 @@ function pertTabHTML(p){
     <div class="panel">
       <div class="panel-title">🎲 蒙特卡洛进度模拟<span class="panel-note">按三点估算随机抽样 ${cache ? cache.n : 2000} 次，取关键路径最长路</span></div>
       <div style="display:flex;gap:10px;align-items:center;margin-bottom:12px">
-        <button class="btn primary" data-action="run-monte">▶ 运行模拟</button>
-        ${cache ? `<span style="font-size:12.5px;color:var(--text-2)">P50 = <b>${fmtNum(cache.p50)} 天</b>（${fmtDM(addDaysStr(p.start, Math.round(cache.p50)))}）｜ P80 = <b style="color:var(--warn)">${fmtNum(cache.p80)} 天</b>（${fmtDM(addDaysStr(p.start, Math.round(cache.p80)))}）｜ P95 = <b style="color:var(--danger)">${fmtNum(cache.p95)} 天</b></span>` : '<span style="font-size:12.5px;color:var(--text-3)">运行后得到不同置信度的完工日期</span>'}
+        <button class="btn primary" data-action="run-monte" ${blocked ? "disabled" : ""}>▶ 运行模拟</button>
+        ${cache ? `<span style="font-size:12.5px;color:var(--text-2)">P50 = <b>${fmtNum(cache.p50)} 天</b>（${fmtDM(addDaysStr(p.start, Math.ceil(cache.p50)))}）｜ P80 = <b style="color:var(--warn)">${fmtNum(cache.p80)} 天</b>（${fmtDM(addDaysStr(p.start, Math.ceil(cache.p80)))}）｜ P95 = <b style="color:var(--danger)">${fmtNum(cache.p95)} 天</b>（${fmtDM(addDaysStr(p.start, Math.ceil(cache.p95)))}）</span>` : '<span style="font-size:12.5px;color:var(--text-3)">先检查任务依赖，再查看完工日期</span>'}
       </div>
       ${cache ? `<canvas id="monte-canvas" width="720" height="240" style="width:100%"></canvas>
-      <div class="calc-box" style="margin-top:10px">样本区间 ${fmtNum(cache.min)} ~ ${fmtNum(cache.max)} 天。行业惯例以 <b>P80</b> 作为承诺工期。</div>` : '<div class="empty-tip">点击「运行模拟」查看工期概率分布直方图</div>'}
+      <div class="calc-box" style="margin-top:10px">
+        <label>目标完工日 <input type="date" id="monte-deadline" min="${esc(p.start)}" value="${esc(monteResult.deadline)}"></label>
+        <p id="monte-summary" aria-live="polite" style="color:var(--text);font-weight:600;margin:6px 0">${deadlineSummary(p.start,monteResult.deadline,cache)}</p>
+        开工日计为第 0 天，按自然日向上取整。调整日期沿用本次抽样结果。
+      </div>` : blocked ? '<div class="empty-tip">存在循环依赖，请先在关键路径页检查任务关系。</div>' : '<div class="empty-tip">点击「运行模拟」查看工期概率分布直方图</div>'}
     </div>
   </div>`;
 }
 function drawMonte(){
-  if(!(monteResult && monteResult.pid === (activeProject()||{}).id)) return;
+  if(!monteResult || !activeProject() || monteResult.key!==scheduleKey(activeProject())) return;
   const c = $('#monte-canvas'); if(!c) return;
   const ctx = c.getContext('2d');
   const d = monteResult.data;
@@ -1996,7 +2022,10 @@ document.addEventListener('click', e => {
     case 'run-monte': {
       const p = activeProject(); if(!p) break;
       const data = runMonteCarlo(p, 2000);
-      monteResult = data ? { pid: p.id, data } : null;
+      if(!data){ monteResult=null; renderContent(); toast('请检查任务和循环依赖'); break; }
+      const key = scheduleKey(p);
+      const deadline = (monteResult?.key===key && monteResult.deadline) || addDaysStr(p.start, Math.ceil(data.p80));
+      monteResult = {key,data,deadline};
       renderContent();
       toast(`模拟完成：P80 = ${fmtNum(data.p80)} 天`);
       break;
